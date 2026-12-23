@@ -1,0 +1,8 @@
+# cargo-deny configuration, run by .github/workflows/security.yml.
+[graph]
+all-features = true
+
+[advisories]
+version = 2
+# Vulnerabilities, unsoundness and unmaintained crates fail. Yanked crates warn only.
+yanked = "warn"
