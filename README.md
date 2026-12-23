@@ -89,8 +89,8 @@ that from any implementation ([#3](https://github.com/Barnett-Studios/cascadr/is
 ## Install
 
 ```sh
-brew tap Barnett-Studios/tap && brew install cascadr   # macOS/Linux
-cargo install cascadr                                   # any platform
+brew install Barnett-Studios/tap/cascadr   # macOS/Linux
+cargo install cascadr                      # any platform
 # container: openai-compat rung only — the image has no `claude`, by design (see
 # "Why this exists" above). Point LLM_OPENAI_COMPAT_URL at an https gateway (http
 # works only to the container's OWN loopback, which the host is not), or build a
