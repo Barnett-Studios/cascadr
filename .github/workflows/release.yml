@@ -167,6 +167,7 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           path: artifacts
+          pattern: cascadr-*
           merge-multiple: true
       - name: Stage per-arch binaries for Dockerfile.dist
         run: |
@@ -249,6 +250,7 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           path: artifacts
+          pattern: cascadr-*
           merge-multiple: true
       - name: Update Homebrew formula
         env:
