@@ -8,6 +8,32 @@
 **Executor: routing · Stable** — feature-complete; maintenance only. The scope is finished,
 not abandoned. See the [component map](https://github.com/Barnett-Studios) for how this fits the rest.
 
+cascadr dispatches a prompt down an ordered list of providers ("rungs"), stopping at the first
+that returns a completion and *failing open* past any rung that is unavailable (down,
+rate-limited, errored). This crate implements two: your Claude subscription, called directly as
+`claude -p` (`anthropic-cli`), then a paid `OpenAI-compatible` endpoint. A local-fleet rung can be
+layered in by a wider cascade, not here.
+
+> Part of the Barnett Studios agentic-harness toolkit → cxpak · commitward · abproof · **cascadr** · …
+
+## What it looks like
+
+Here `claude` is not on `PATH`, and a local stub with a canned reply stands in for the paid gateway.
+The second run also points the subscription at a proxy and the paid rung at a dead port:
+
+```console
+$ export LLM_OPENAI_COMPAT_URL=http://127.0.0.1:8765
+$ cascadr --prompt "Say hello."
+[router] ⚠ anthropic-cli unavailable → openai-compat
+Hello from the second rung.
+$ ANTHROPIC_BASE_URL=http://127.0.0.1:4000 LLM_OPENAI_COMPAT_URL=http://127.0.0.1:9 \
+    cascadr --prompt "Say hello."; echo "exit $?"
+[router] ⚠ anthropic-cli unavailable → openai-compat
+[router] ⚠ openai-compat unavailable → none
+cascadr: every rung was unavailable: anthropic-cli: subscription_hop_proxied_anthropic_base_url; openai-compat: conn_refused_or_timeout
+exit 1
+```
+
 ## Why this exists
 
 **A subscription cockpit's hop cannot be routed through a proxy without breaking prompt-cache
@@ -56,19 +82,9 @@ capability flag on the trait for that case; it is not implemented here, because 
 **Scope, stated because it is easy to assume otherwise:** cascadr is **availability failover, not
 a quality router**. It never inspects a completion's content — a reachable rung's answer ends the
 cascade, however poor it is. OpenRouter and LiteLLM route on capability and price; cascadr decides
-whether the *free* hop answered, and covers the one hop they structurally cannot. A caller that
-wants to reject an answer and force escalation implements `Provider` as a scoring wrapper and
-returns `ProviderError::Failed`; the Router honours that from any implementation
-([#3](https://github.com/Barnett-Studios/cascadr/issues/3)).
-
-## What it does
-
-cascadr dispatches a prompt down an ordered list of providers, stopping at the first that
-returns a completion and *failing open* past any rung that is unavailable (down, rate-limited,
-errored). This crate implements the `claude -p (anthropic-cli)` and paid `OpenAI-compatible`
-rungs of that cascade; a local-fleet rung can be layered in by a wider cascade, not here.
-
-> Part of the Barnett Studios agentic-harness toolkit → cxpak · commitward · abproof · **cascadr** · …
+whether the *free* hop answered. A caller that wants to reject an answer and force escalation
+implements `Provider` as a scoring wrapper and returns `ProviderError::Failed`; the Router honours
+that from any implementation ([#3](https://github.com/Barnett-Studios/cascadr/issues/3)).
 
 ## Install
 
@@ -76,7 +92,7 @@ rungs of that cascade; a local-fleet rung can be layered in by a wider cascade, 
 brew tap Barnett-Studios/tap && brew install cascadr   # macOS/Linux
 cargo install cascadr                                   # any platform
 # container: openai-compat rung only — the image has no `claude`, by design (see
-# "Why this exists" below). Point LLM_OPENAI_COMPAT_URL at an https gateway (http
+# "Why this exists" above). Point LLM_OPENAI_COMPAT_URL at an https gateway (http
 # works only to the container's OWN loopback, which the host is not), or build a
 # derived image that adds `claude` for the subscription rung too (cascadr#26).
 docker run --rm -i -e LLM_OPENAI_COMPAT_URL=https://your-gateway \
@@ -104,7 +120,7 @@ then an OpenAI-compatible rung if `LLM_OPENAI_COMPAT_URL` is set. Exit `0` on a 
 
 ```toml
 [dependencies]
-cascadr = "0.1"
+cascadr = "0.3"
 ```
 
 ```rust
