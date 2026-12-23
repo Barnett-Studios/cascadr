@@ -4,5 +4,8 @@ all-features = true
 
 [advisories]
 version = 2
-# Vulnerabilities, unsoundness and unmaintained crates fail. Yanked crates warn only.
+# Vulnerabilities, unsound and unmaintained crates fail, transitive ones included.
+# Yanked crates warn only.
+unsound = "all"
+unmaintained = "all"
 yanked = "warn"
