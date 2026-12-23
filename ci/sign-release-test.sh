@@ -7,6 +7,7 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 dir="$work/artifacts"
 export GITHUB_REPOSITORY=owner/repo
+export VERIFY_ARGS="$work/verify-args"
 export PATH="$work/bin:$PATH"
 
 mkdir "$work/bin"
@@ -14,6 +15,7 @@ cat > "$work/bin/cosign" <<'STUB'
 #!/usr/bin/env bash
 # The bundle is the blob's digest. FAIL_sign / FAIL_verify name a blob on which that verb fails.
 verb=${1%-blob} blob=${!#}
+[ "$verb" != verify ] || echo "$*" >> "$VERIFY_ARGS"
 while [ "$1" != --bundle ]; do shift; done
 fail=FAIL_$verb
 [ "${!fail:-}" != "$blob" ] || exit 1
@@ -38,6 +40,12 @@ die() { echo "FAIL: $*" >&2; cat "$work/log" >&2; exit 1; }
 fresh
 run || die "complete set rejected"
 checksums_match || die "checksums do not match"
+identity='^https://github\.com/owner/repo/\.github/workflows/release\.yml@refs/tags/v'
+issuer=https://token.actions.githubusercontent.com
+for a in "${archives[@]}"; do
+  grep -qxF -- "verify-blob --bundle $a.sigstore.json --certificate-identity-regexp $identity --certificate-oidc-issuer $issuer $a" "$VERIFY_ARGS" \
+    || die "$a: not verified against this repository's release workflow on a v* tag"
+done
 for a in "${archives[@]}"; do
   grep -q " $a\$" "$dir/SHA256SUMS" || die "no checksum for $a"
   [ -s "$dir/$a.sigstore.json" ] || die "no bundle for $a"
