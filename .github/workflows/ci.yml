@@ -79,3 +79,11 @@ jobs:
         run: docker build -t cascadr-ci:dockerfile-dist -f Dockerfile.dist --build-arg TARGETARCH=amd64 .
       - name: curl present and executable in Dockerfile.dist image
         run: docker run --rm --entrypoint curl cascadr-ci:dockerfile-dist --version
+
+  sign-release-selftest:
+    # Runs ci/sign-release.sh against dummy archives with a stand-in cosign.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - name: self-test release checksums and signing
+        run: ci/sign-release-test.sh

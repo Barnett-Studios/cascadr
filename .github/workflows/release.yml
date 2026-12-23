@@ -125,12 +125,24 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write   # create the GitHub Release
+      id-token: write   # cosign keyless signing via GitHub OIDC
     steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
       - name: Download all artifacts
         uses: actions/download-artifact@v4
         with:
           path: artifacts
           merge-multiple: true
+      - name: Install cosign
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+      - name: Checksum and sign the release archives
+        run: |
+          ci/sign-release.sh artifacts \
+            cascadr-x86_64-unknown-linux-gnu.tar.gz \
+            cascadr-aarch64-unknown-linux-gnu.tar.gz \
+            cascadr-x86_64-apple-darwin.tar.gz \
+            cascadr-aarch64-apple-darwin.tar.gz \
+            cascadr-x86_64-pc-windows-msvc.zip
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
