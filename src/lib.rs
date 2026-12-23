@@ -745,6 +745,9 @@ impl Provider for Router {
         &self,
         prompt: &str,
     ) -> Result<(String, &'static str), ProviderError> {
+        if self.providers.is_empty() {
+            return Err(ProviderError::Unavailable("no_providers".to_string()));
+        }
         let mut reasons: Vec<String> = Vec::new();
         for (i, provider) in self.providers.iter().enumerate() {
             match provider.dispatch_with_label(prompt).await {
@@ -1573,6 +1576,14 @@ mod tests {
             seen.lock().expect("lock poisoned").as_deref(),
             Some(marker),
             "router must forward the prompt unchanged — no transform seam exists"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_empty_router_says_no_providers() {
+        assert_eq!(
+            Router::new(Vec::new()).dispatch("prompt").await,
+            Err(ProviderError::Unavailable("no_providers".to_string()))
         );
     }
 

@@ -4,13 +4,41 @@
 //! first — invoked directly, **never proxied** (cache-integrity), then an
 //! OpenAI-compatible rung if `LLM_OPENAI_COMPAT_URL` is set. Reads the prompt from
 //! `--prompt` or stdin and prints the completion. Exit 0 on a completion, 1 if
-//! every rung was unavailable, 64 on a usage error.
+//! a rung failed or every rung was unavailable, 64 on a usage error.
 
 use std::io::Read;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use cascadr::{ClaudeCliDispatch, OpenAiCompat, Provider, Router};
+use cascadr::{ClaudeCliDispatch, OpenAiCompat, Provider, ProviderError, Router};
+
+/// Prefixes a rung's `Failed` reason with its label, so the exit message names the rung.
+struct Named(Box<dyn Provider>);
+
+#[async_trait::async_trait]
+impl Provider for Named {
+    async fn dispatch(&self, prompt: &str) -> Result<String, ProviderError> {
+        self.0.dispatch(prompt).await.map_err(|e| match e {
+            ProviderError::Failed(reason) => {
+                ProviderError::Failed(format!("{}: {reason}", self.0.label()))
+            }
+            unavailable => unavailable,
+        })
+    }
+
+    fn label(&self) -> &'static str {
+        self.0.label()
+    }
+}
+
+fn failure_message(error: &ProviderError) -> String {
+    match error {
+        ProviderError::Unavailable(reason) => {
+            format!("cascadr: every rung was unavailable: {reason}")
+        }
+        ProviderError::Failed(reason) => format!("cascadr: rung failed: {reason}"),
+    }
+}
 
 #[tokio::main]
 async fn main() {
@@ -62,9 +90,9 @@ async fn main() {
     // Permission checks stay ON for the binary. `dotclaude`'s own sandboxed
     // measurement path opts in via the library, where the containment is known.
     let anthropic = ClaudeCliDispatch::new(model, timeout, work_dir);
-    let mut providers: Vec<Box<dyn Provider>> = vec![Box::new(anthropic)];
+    let mut providers: Vec<Box<dyn Provider>> = vec![Box::new(Named(Box::new(anthropic)))];
     if let Some(openai_compat) = OpenAiCompat::from_env(timeout) {
-        providers.push(Box::new(openai_compat));
+        providers.push(Box::new(Named(Box::new(openai_compat))));
     }
     let router = Router::new(providers);
 
@@ -74,7 +102,7 @@ async fn main() {
             std::process::exit(0);
         }
         Err(e) => {
-            eprintln!("cascadr: every rung was unavailable: {e}");
+            eprintln!("{}", failure_message(&e));
             std::process::exit(1);
         }
     }
@@ -83,4 +111,35 @@ async fn main() {
 fn usage_err(msg: &str) -> ! {
     eprintln!("cascadr: {msg}");
     std::process::exit(64);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Rejecting;
+
+    #[async_trait::async_trait]
+    impl Provider for Rejecting {
+        async fn dispatch(&self, _prompt: &str) -> Result<String, ProviderError> {
+            Err(ProviderError::Failed("bad completion".to_string()))
+        }
+        fn label(&self) -> &'static str {
+            "openai-compat"
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_result_names_the_rung_that_failed() {
+        let router = Router::new(vec![Box::new(Named(Box::new(Rejecting)))]);
+        let error = router.dispatch("p").await.expect_err("the rung fails");
+        assert_eq!(
+            failure_message(&error),
+            "cascadr: rung failed: openai-compat: bad completion"
+        );
+        assert_eq!(
+            failure_message(&ProviderError::Unavailable("a: http_429".to_string())),
+            "cascadr: every rung was unavailable: a: http_429"
+        );
+    }
 }
