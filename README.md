@@ -124,6 +124,28 @@ next rung instead of surfacing a fake completion.
 
 See [`CONTRACT.md`](CONTRACT.md).
 
+## Verify a download
+
+Releases after v0.3.2 carry, for each archive, a keyless [cosign](https://github.com/sigstore/cosign)
+signature bundle (`<archive>.sigstore.json`), and one `SHA256SUMS` over all archives. v0.3.2 and
+earlier have neither.
+
+With cosign 3, download an archive and its bundle from the release page, then:
+
+```sh
+cosign verify-blob cascadr-x86_64-unknown-linux-gnu.tar.gz \
+  --bundle cascadr-x86_64-unknown-linux-gnu.tar.gz.sigstore.json \
+  --certificate-identity-regexp '^https://github\.com/Barnett-Studios/cascadr/\.github/workflows/release\.yml@refs/tags/v' \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com
+```
+
+`Verified OK` means this repository's release workflow signed exactly that file on a `v*` tag. The
+bundle carries the transparency-log proof, but cosign still fetches Sigstore's trust root. To verify
+without a network, run `cosign initialize` once while online, then add
+`--trusted-root ~/.sigstore/root/tuf-repo-cdn.sigstore.dev/targets/trusted_root.json`.
+
+`SHA256SUMS` on its own detects a corrupted download, not a replaced one.
+
 ## License
 
 Licensed under either of [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE) at your option.
