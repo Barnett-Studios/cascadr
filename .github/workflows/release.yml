@@ -53,7 +53,7 @@ jobs:
             archive: zip
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
       - name: resolve toolchain
         id: rust
         shell: bash   # windows-latest defaults to pwsh, where sed/$GITHUB_OUTPUT don't work
@@ -80,7 +80,7 @@ jobs:
           cargo install cargo-zigbuild --locked --version 0.23.4
           zig version
           cargo-zigbuild --version
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
         with:
           key: ${{ matrix.target }}
       - name: Build
@@ -115,7 +115,7 @@ jobs:
         shell: pwsh
         run: Compress-Archive -Path target/${{ matrix.target }}/release/cascadr.exe -DestinationPath cascadr-${{ matrix.target }}.zip
       - name: Upload artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
         with:
           name: cascadr-${{ matrix.target }}
           path: cascadr-${{ matrix.target }}.*
@@ -129,7 +129,7 @@ jobs:
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
       - name: Download all artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4.3.0
         with:
           path: artifacts
           pattern: cascadr-*
@@ -152,7 +152,7 @@ jobs:
           files: artifacts/*
 
   docker:
-    needs: build
+    needs: release
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
@@ -160,11 +160,11 @@ jobs:
       packages: write
       id-token: write   # cosign keyless signing via GitHub OIDC
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
       - name: Compute lowercase image name
         run: echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_ENV"
       - name: Download Linux artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4.3.0
         with:
           path: artifacts
           pattern: cascadr-*
@@ -212,11 +212,11 @@ jobs:
         run: cosign sign --yes "${IMAGE}@${DIGEST}"
 
   publish:
-    needs: build
+    needs: release
     if: ${{ !contains(github.ref_name, '-') }}   # skip crates.io on prerelease tags
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
       - name: resolve toolchain
         id: rust
         shell: bash   # windows-latest defaults to pwsh, where sed/$GITHUB_OUTPUT don't work
@@ -247,7 +247,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Download all artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4.3.0
         with:
           path: artifacts
           pattern: cascadr-*
