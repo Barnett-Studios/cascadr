@@ -42,6 +42,7 @@ lives in the hop this crate spawns, over the names that hop is actually given.
 is *unavailable* (down, non-2xx, rate-limited, an `anthropic-cli` `is_error` body, or a
 subprocess rung that **exited non-zero**) maps to `ProviderError::Unavailable` and the Router
 advances to the next rung. Only when **every** rung is unavailable does `dispatch` return an error.
+A router with no rungs returns `Unavailable("no_providers")`.
 A genuine task failure (a real completion that happens to be wrong) is a completion, not an
 unavailability — it surfaces downstream, not swallowed.
 
@@ -76,6 +77,53 @@ rung it ends the cascade; the trait is public and the Router honours the variant
 implementation, which `a_caller_can_force_escalation_by_composition` proves through the public
 surface. No hook is shipped for it because a wrapper is the hook, and the scoring function is the
 caller's — cascadr has no basis for one.
+
+## Error classes
+
+`ProviderError::class()` returns an `ErrorClass` (`#[non_exhaustive]`), read from the reason.
+`is_transient()` is true for `RateLimited`, `Server` and `Unreachable`.
+
+Every failed `curl` call reads `conn_refused_or_timeout`, so `Unreachable`: refused or timed out, but
+also a host that does not resolve, a bad certificate or a malformed URL, which no retry fixes. A
+caller should limit its retries. A 3xx answer is not followed; it reads `http_4xx`, so `Rejected`.
+
+| Class | Reasons |
+|---|---|
+| `RateLimited` | `http_429`, `anthropic_cli_http_429`, `cooling_down` |
+| `Server` | `http_5xx`, `anthropic_cli_http_5xx` |
+| `Rejected` | `http_4xx`, `anthropic_cli_http_4xx` |
+| `Unreachable` | `conn_refused_or_timeout` (also when `curl` itself cannot start), `reviewer timed out after …` |
+| `Process` | `reviewer spawn failed: …`, `reviewer process has no PID`, `reviewer stdin write: …`, `reviewer I/O error: …`, `reviewer_process_failed_exit_…` |
+| `Malformed` | `openai_compat_malformed_response` |
+| `Other` | `anthropic_cli_is_error`, `subscription_hop_…`, `openai_compat_bad_scheme`, `openai_compat_unconfigured`, `openai-compat payload serialization: …`, `no_providers`, and every reason this crate does not know |
+
+A `Router`'s aggregated reason (`label: reason; label: reason`) has one class: the first `Server`
+or `Unreachable` rung's; failing that `RateLimited` if any rung was; failing that the class all
+rungs share; otherwise `Other`. So a `RateLimited` cascade is one where no rung can recover sooner
+than a rate limit lifts. A custom provider's reason of the form `word: known_reason` reads as such
+a rung. A routing event carries each rung's own class.
+
+## Cooldown
+
+`Router::with_cooldown(window)` is off by default. A rung whose error class is `RateLimited` is
+skipped by that `Router` for `window` and named `cooling_down` in the aggregated reason. When every
+rung is cooling down as a call starts, that call tries them all in order. When only some are, the
+skipped ones are not asked, even if every other rung is unavailable. The state is shared by
+concurrent calls; a call already in a rung is not interrupted. A `Failed` result with a
+`RateLimited` reason ends its call and cools the rung too.
+
+## Routing events
+
+`Router::with_observer(f)` hands `f` one `RouteEvent` per rung the call considered: `rung` (label),
+`position` (from 0), `outcome` (`Served`, `Unavailable`, `Failed`, `Skipped`), `class` (`None`
+when served) and `elapsed` (zero when skipped). Rungs after the one that ends the call get none,
+and neither does an empty router. No event carries the prompt, the completion, a reason string, a
+URL or a key. With an observer set, that `Router` prints no `[router] ⚠ …` line; without one the
+line is printed for each unavailable or skipped rung.
+
+The observer runs inline, after its rung and before the next. A panic in it is caught and the call
+goes on (the process's panic hook still runs; under `panic = "abort"` nothing is caught). A slow
+observer delays the call by as long as it takes and cannot change the outcome.
 
 ## One completion shape, whichever rung answers
 
@@ -156,7 +204,15 @@ impl ClaudeCliDispatch { pub fn new(model: String, timeout: Duration, work_dir: 
 pub fn claude_argv(model: &str, skip_permissions: bool) -> Vec<String>;
 pub struct OpenAiCompat { /* … */ }   // from_env: $LLM_OPENAI_COMPAT_URL + $LLM_OPENAI_COMPAT_MODEL
 pub struct Router { /* … */ }         // Router::new(Vec<Box<dyn Provider>>)
+impl Router {
+    pub fn with_cooldown(self, window: Duration) -> Self;
+    pub fn with_observer(self, observer: impl Fn(&RouteEvent) + Send + Sync + 'static) -> Self;
+}
 pub enum ProviderError { Unavailable(String), /* … */ }
+impl ProviderError { pub fn class(&self) -> ErrorClass; pub fn is_transient(&self) -> bool; }
+pub enum ErrorClass { RateLimited, /* … */ }   // non_exhaustive; as_str()
+pub struct RouteEvent { pub rung, position, outcome, class, elapsed }   // non_exhaustive
+pub enum RouteOutcome { Served, Unavailable, Failed, Skipped }          // non_exhaustive; as_str()
 pub fn classify_http_status(status: u16) -> Option<&'static str>;
 pub fn is_unavailable_status(status: u16) -> bool;
 pub fn classify_anthropic_cli(stdout: &str) -> Option<&'static str>;
@@ -185,11 +241,16 @@ the subscription hop.
 ## CLI
 
 ```
-cascadr [--model <name>] [--prompt <text>]   # prompt also read from stdin
+cascadr [--model <name>] [--prompt <text>] [--events]   # prompt also read from stdin
 ```
 
-Exit `0` completion · `1` all rungs unavailable · `64` usage. Built from env:
-`claude -p` rung (needs `claude` on PATH) then `$LLM_OPENAI_COMPAT_URL` if set.
+Exit `0` completion · `1` a rung failed (`cascadr: rung failed: <label>: <reason>`) or all rungs
+unavailable · `64` usage. Built from env: `claude -p` rung (needs `claude` on PATH) then
+`$LLM_OPENAI_COMPAT_URL` if set.
+
+`--events` writes one JSON object per rung to stderr in place of the `[router] ⚠ …` line, with keys
+`rung`, `position`, `outcome`, `class` (`null` when served) and `elapsed_ms`. The final
+`cascadr: …` message of a failed run is still plain text.
 
 ## What the compat rung can talk to
 

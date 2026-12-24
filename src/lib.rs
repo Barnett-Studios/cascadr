@@ -12,11 +12,18 @@
 //! success or the first genuine completion failure (`ProviderError::Failed`), and
 //! falling through classified-`Unavailable` hops to the next provider. All hops
 //! exhausted → an aggregated `Unavailable` naming each hop's classified reason.
+//!
+//! [`ProviderError::class`] says what kind of failure a reason is. A `Router` can also cool down
+//! a rate-limited rung ([`Router::with_cooldown`]) and report each rung's outcome
+//! ([`Router::with_observer`]).
 
 use serde_json::Value;
 use std::collections::BTreeMap;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
+use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
+use tokio::time::Instant;
 
 /// A provider dispatch failure. `Unavailable` is fail-open — the caller (a `Router`)
 /// may try the next hop. `Failed` is a genuine bad completion from a reachable
@@ -32,6 +39,153 @@ impl std::fmt::Display for ProviderError {
         match self {
             ProviderError::Unavailable(s) | ProviderError::Failed(s) => write!(f, "{s}"),
         }
+    }
+}
+
+/// What kind of failure a [`ProviderError`] is, for callers that branch on it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum ErrorClass {
+    /// HTTP 429 from either rung, or a rung skipped while cooling down.
+    RateLimited,
+    /// HTTP 5xx.
+    Server,
+    /// Any other HTTP 4xx, such as a rejected key or an unknown model.
+    Rejected,
+    /// Connection refused, or timed out.
+    Unreachable,
+    /// The CLI did not start, exited non-zero, or could not be talked to.
+    Process,
+    /// The backend answered with something that is not a completion.
+    Malformed,
+    /// None of the above, including every reason this crate does not know.
+    Other,
+}
+
+impl ErrorClass {
+    /// Stable snake_case name, as printed by `cascadr --events`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ErrorClass::RateLimited => "rate_limited",
+            ErrorClass::Server => "server",
+            ErrorClass::Rejected => "rejected",
+            ErrorClass::Unreachable => "unreachable",
+            ErrorClass::Process => "process",
+            ErrorClass::Malformed => "malformed",
+            ErrorClass::Other => "other",
+        }
+    }
+}
+
+/// Every reason this crate builds, with its class. An entry ending in `_` or a space is the
+/// prefix of a reason with a variable tail; every other entry matches a whole reason.
+/// `conn_refused_or_timeout` covers every failed `curl` call, whatever the cause.
+const REASON_CLASSES: &[(&str, ErrorClass)] = &[
+    ("http_429", ErrorClass::RateLimited),
+    ("http_5xx", ErrorClass::Server),
+    ("http_4xx", ErrorClass::Rejected),
+    ("anthropic_cli_http_429", ErrorClass::RateLimited),
+    ("anthropic_cli_http_5xx", ErrorClass::Server),
+    ("anthropic_cli_http_4xx", ErrorClass::Rejected),
+    ("anthropic_cli_is_error", ErrorClass::Other),
+    ("conn_refused_or_timeout", ErrorClass::Unreachable),
+    ("openai_compat_malformed_response", ErrorClass::Malformed),
+    ("openai_compat_bad_scheme", ErrorClass::Other),
+    ("openai_compat_unconfigured", ErrorClass::Other),
+    ("openai-compat payload serialization: ", ErrorClass::Other),
+    (
+        "subscription_hop_proxied_anthropic_base_url",
+        ErrorClass::Other,
+    ),
+    (
+        "subscription_hop_proxied_anthropic_api_url",
+        ErrorClass::Other,
+    ),
+    ("subscription_hop_proxied", ErrorClass::Other),
+    ("subscription_hop_bedrock", ErrorClass::Other),
+    ("reviewer_process_failed_exit_", ErrorClass::Process),
+    ("reviewer spawn failed: ", ErrorClass::Process),
+    ("reviewer process has no PID", ErrorClass::Process),
+    ("reviewer stdin write: ", ErrorClass::Process),
+    ("reviewer I/O error: ", ErrorClass::Process),
+    ("reviewer timed out after ", ErrorClass::Unreachable),
+    ("cooling_down", ErrorClass::RateLimited),
+    ("no_providers", ErrorClass::Other),
+];
+
+fn token_class(reason: &str) -> Option<ErrorClass> {
+    REASON_CLASSES
+        .iter()
+        .find(|(token, _)| {
+            if token.ends_with(['_', ' ']) {
+                reason.starts_with(token)
+            } else {
+                reason == *token
+            }
+        })
+        .map(|(_, class)| *class)
+}
+
+/// The class of one `label: reason` hop of a [`Router`]'s aggregated reason, or `None` when
+/// `hop` has no label. Nested routers stack labels; a label holds no whitespace.
+fn hop_class(hop: &str) -> Option<ErrorClass> {
+    fn unlabel(text: &str) -> Option<&str> {
+        let (label, rest) = text.split_once(": ")?;
+        (!label.contains(char::is_whitespace)).then_some(rest)
+    }
+    let mut reason = unlabel(hop)?;
+    loop {
+        if let Some(class) = token_class(reason) {
+            return Some(class);
+        }
+        match unlabel(reason) {
+            Some(rest) => reason = rest,
+            None => return Some(ErrorClass::Other),
+        }
+    }
+}
+
+fn reason_class(reason: &str) -> ErrorClass {
+    if let Some(class) = token_class(reason) {
+        return class;
+    }
+    let hops: Vec<ErrorClass> = reason.split("; ").filter_map(hop_class).collect();
+    let any = |wanted: &[ErrorClass]| hops.iter().copied().find(|c| wanted.contains(c));
+    any(&[ErrorClass::Server, ErrorClass::Unreachable])
+        .or_else(|| any(&[ErrorClass::RateLimited]))
+        .or_else(|| {
+            let first = hops.first().copied()?;
+            hops.iter().all(|c| *c == first).then_some(first)
+        })
+        .unwrap_or(ErrorClass::Other)
+}
+
+impl ProviderError {
+    /// The failure's [`ErrorClass`], read from its reason. A reason this crate does not know
+    /// is [`ErrorClass::Other`].
+    ///
+    /// A [`Router`]'s aggregated reason names several rungs. Its class is the first `Server` or
+    /// `Unreachable` among them; failing that `RateLimited` if any rung was; failing that the
+    /// class they all share; otherwise `Other`. So `RateLimited` means no rung can recover
+    /// sooner than a rate limit lifts. [`Router::with_observer`] reports each rung's own class.
+    pub fn class(&self) -> ErrorClass {
+        match self {
+            ProviderError::Unavailable(reason) | ProviderError::Failed(reason) => {
+                reason_class(reason)
+            }
+        }
+    }
+
+    /// Whether the same call may succeed later: the class is `RateLimited`, `Server` or
+    /// `Unreachable`.
+    ///
+    /// Every failed `curl` call reads as `Unreachable`, including a wrong address or a bad
+    /// certificate that no retry fixes, so limit retries.
+    pub fn is_transient(&self) -> bool {
+        matches!(
+            self.class(),
+            ErrorClass::RateLimited | ErrorClass::Server | ErrorClass::Unreachable
+        )
     }
 }
 
@@ -711,18 +865,138 @@ impl Provider for OpenAiCompat {
 
 // ---- Router: config-ordered fallthrough over Unavailable hops ----
 
+/// How one rung of a [`Router`] call ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum RouteOutcome {
+    /// It answered, and the call ended.
+    Served,
+    /// It was unavailable, and the call moved on.
+    Unavailable,
+    /// It returned [`ProviderError::Failed`], and the call ended.
+    Failed,
+    /// It was not asked, because it is cooling down.
+    Skipped,
+}
+
+impl RouteOutcome {
+    /// Stable snake_case name, as printed by `cascadr --events`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RouteOutcome::Served => "served",
+            RouteOutcome::Unavailable => "unavailable",
+            RouteOutcome::Failed => "failed",
+            RouteOutcome::Skipped => "skipped",
+        }
+    }
+}
+
+/// One rung's outcome, handed to a [`Router`]'s observer. It carries no prompt, completion,
+/// reason text, URL or key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct RouteEvent {
+    /// The rung's [`Provider::label`].
+    pub rung: &'static str,
+    /// The rung's index in the cascade, from 0.
+    pub position: usize,
+    /// How the rung ended.
+    pub outcome: RouteOutcome,
+    /// The failure's class; `None` when the rung served. A skipped rung is `RateLimited`.
+    pub class: Option<ErrorClass>,
+    /// Time spent in the rung; zero when it was skipped.
+    pub elapsed: Duration,
+}
+
+type Observer = Box<dyn Fn(&RouteEvent) + Send + Sync>;
+
 /// Walks providers in config order. First `Ok` wins; a `Failed` short-circuits
 /// (retrying elsewhere would not help — it is a completion failure, not an infra
 /// one); an `Unavailable` hop is recorded and the walk continues. All-`Unavailable`
-/// returns an aggregated `Unavailable` naming every hop's classified reason. Finite
-/// walk, no retries — each provider gets exactly one attempt per `dispatch` call.
+/// returns an aggregated `Unavailable` naming every hop's classified reason, and a
+/// router with no providers returns `Unavailable("no_providers")`. Finite
+/// walk, no retries — each provider gets at most one attempt per `dispatch` call.
 pub struct Router {
     providers: Vec<Box<dyn Provider>>,
+    cooldown: Option<Duration>,
+    /// Position of each rung that has answered `RateLimited`, with when it last did.
+    rate_limited: Mutex<BTreeMap<usize, Instant>>,
+    observer: Option<Observer>,
 }
 
 impl Router {
+    /// A cascade over `providers`, cheapest first, with no cooldown and no observer.
     pub fn new(providers: Vec<Box<dyn Provider>>) -> Self {
-        Self { providers }
+        Self {
+            providers,
+            cooldown: None,
+            rate_limited: Mutex::default(),
+            observer: None,
+        }
+    }
+
+    /// Skip a rung for `window` after it answers [`ErrorClass::RateLimited`]. Off by default.
+    ///
+    /// A skipped rung is named `cooling_down` in the aggregated reason. When every rung is
+    /// cooling down as a call starts, that call skips none of them. A `Failed` result with a
+    /// `RateLimited` reason ends its call and cools the rung too.
+    pub fn with_cooldown(mut self, window: Duration) -> Self {
+        self.cooldown = Some(window);
+        self
+    }
+
+    /// Hand each rung's [`RouteEvent`] to `observer`, in place of the stderr fallthrough line.
+    /// Rungs after the one that ends a call get no event.
+    ///
+    /// `observer` runs on the dispatching task, after its rung and before the next one. A panic
+    /// in it is caught (the panic hook still runs) and the call goes on. A slow observer delays
+    /// the call by as long as it takes and cannot change the outcome; send the event to a
+    /// channel if handling it blocks.
+    pub fn with_observer(mut self, observer: impl Fn(&RouteEvent) + Send + Sync + 'static) -> Self {
+        self.observer = Some(Box::new(observer));
+        self
+    }
+
+    /// Which rungs this call skips: those inside their cooldown, unless that is all of them.
+    fn skipped(&self) -> Vec<bool> {
+        let marks = self
+            .rate_limited
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let cooling: Vec<bool> = (0..self.providers.len())
+            .map(|i| {
+                self.cooldown
+                    .zip(marks.get(&i))
+                    .is_some_and(|(window, at)| at.elapsed() < window)
+            })
+            .collect();
+        if cooling.iter().all(|c| *c) {
+            vec![false; cooling.len()]
+        } else {
+            cooling
+        }
+    }
+
+    fn report(&self, event: RouteEvent) {
+        match &self.observer {
+            // An observer's panic is its own bug, and must not cost the caller the call.
+            Some(observer) => drop(catch_unwind(AssertUnwindSafe(|| observer(&event)))),
+            None if matches!(
+                event.outcome,
+                RouteOutcome::Unavailable | RouteOutcome::Skipped
+            ) =>
+            {
+                let next = self
+                    .providers
+                    .get(event.position + 1)
+                    .map_or("none", |p| p.label());
+                eprintln!(
+                    "[router] \u{26A0} {} unavailable \u{2192} {next}",
+                    event.rung
+                );
+            }
+            None => {}
+        }
     }
 }
 
@@ -745,23 +1019,51 @@ impl Provider for Router {
         &self,
         prompt: &str,
     ) -> Result<(String, &'static str), ProviderError> {
+        if self.providers.is_empty() {
+            return Err(ProviderError::Unavailable("no_providers".to_string()));
+        }
         let mut reasons: Vec<String> = Vec::new();
-        for (i, provider) in self.providers.iter().enumerate() {
-            match provider.dispatch_with_label(prompt).await {
-                Ok((text, label)) => return Ok((text, label)),
-                Err(ProviderError::Failed(msg)) => return Err(ProviderError::Failed(msg)),
-                Err(ProviderError::Unavailable(reason)) => {
-                    let next = self
-                        .providers
-                        .get(i + 1)
-                        .map(|p| p.label())
-                        .unwrap_or("none");
-                    eprintln!(
-                        "[router] \u{26A0} {} unavailable \u{2192} {next}",
-                        provider.label()
-                    );
-                    reasons.push(format!("{}: {reason}", provider.label()));
+        for (position, (provider, skip)) in self.providers.iter().zip(self.skipped()).enumerate() {
+            let rung = provider.label();
+            if skip {
+                reasons.push(format!("{rung}: cooling_down"));
+                self.report(RouteEvent {
+                    rung,
+                    position,
+                    outcome: RouteOutcome::Skipped,
+                    class: Some(ErrorClass::RateLimited),
+                    elapsed: Duration::ZERO,
+                });
+                continue;
+            }
+            let started = Instant::now();
+            let result = provider.dispatch_with_label(prompt).await;
+            let (outcome, class) = match &result {
+                Ok(_) => (RouteOutcome::Served, None),
+                Err(e @ ProviderError::Unavailable(_)) => {
+                    (RouteOutcome::Unavailable, Some(e.class()))
                 }
+                Err(e @ ProviderError::Failed(_)) => (RouteOutcome::Failed, Some(e.class())),
+            };
+            if self.cooldown.is_some() && class == Some(ErrorClass::RateLimited) {
+                self.rate_limited
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .insert(position, Instant::now());
+            }
+            self.report(RouteEvent {
+                rung,
+                position,
+                outcome,
+                class,
+                elapsed: started.elapsed(),
+            });
+            match result {
+                Ok(served) => return Ok(served),
+                Err(ProviderError::Unavailable(reason)) => {
+                    reasons.push(format!("{rung}: {reason}"));
+                }
+                Err(failed) => return Err(failed),
             }
         }
         Err(ProviderError::Unavailable(reasons.join("; ")))
@@ -771,6 +1073,8 @@ impl Provider for Router {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
 
     // ---- cascadr#9: the subscription hop refuses a proxy -----------------------
     //
@@ -1573,6 +1877,419 @@ mod tests {
             seen.lock().expect("lock poisoned").as_deref(),
             Some(marker),
             "router must forward the prompt unchanged — no transform seam exists"
+        );
+    }
+
+    // ---- error classes ---------------------------------------------------------
+
+    fn unavailable(reason: &str) -> ProviderError {
+        ProviderError::Unavailable(reason.to_string())
+    }
+
+    #[test]
+    fn each_reason_has_its_class() {
+        use ErrorClass::*;
+        for (reason, class) in [
+            ("http_429", RateLimited),
+            ("anthropic_cli_http_429", RateLimited),
+            ("cooling_down", RateLimited),
+            ("http_5xx", Server),
+            ("anthropic_cli_http_5xx", Server),
+            ("http_4xx", Rejected),
+            ("anthropic_cli_http_4xx", Rejected),
+            ("conn_refused_or_timeout", Unreachable),
+            ("reviewer timed out after 100ms", Unreachable),
+            ("reviewer_process_failed_exit_1", Process),
+            ("reviewer spawn failed: x", Process),
+            ("reviewer process has no PID", Process),
+            ("reviewer stdin write: x", Process),
+            ("reviewer I/O error: x", Process),
+            ("openai_compat_malformed_response", Malformed),
+            ("anthropic_cli_is_error", Other),
+            ("subscription_hop_bedrock", Other),
+            ("openai_compat_bad_scheme", Other),
+            ("no_providers", Other),
+            ("something a custom provider said", Other),
+            ("upstream said: http_429", Other),
+            ("first; http_429", Other),
+            // A Router's aggregate: Server or Unreachable, then RateLimited, then the
+            // class all rungs share.
+            ("a: http_429; b: anthropic_cli_http_429", RateLimited),
+            ("a: http_429; b: conn_refused_or_timeout", Unreachable),
+            ("a: subscription_hop_bedrock; b: http_429", RateLimited),
+            ("a: cooling_down; b: http_5xx", Server),
+            ("a: http_4xx; b: http_4xx", Rejected),
+            ("a: http_4xx; b: openai_compat_malformed_response", Other),
+            ("router: a: http_5xx; b: http_4xx", Server),
+            ("a: reviewer spawn failed: x", Process),
+        ] {
+            let transient = matches!(class, RateLimited | Server | Unreachable);
+            for error in [
+                unavailable(reason),
+                ProviderError::Failed(reason.to_string()),
+            ] {
+                assert_eq!(error.class(), class, "{reason}");
+                assert_eq!(error.is_transient(), transient, "{reason}");
+            }
+        }
+    }
+
+    /// Drives the paths that build a `ProviderError` without a child `claude`; those are
+    /// driven by `tests/error_class.rs`.
+    #[tokio::test]
+    async fn every_reason_this_crate_builds_has_a_class_entry() {
+        let mut built: Vec<ProviderError> = Vec::new();
+        for url in ["not-a-url", "ftp://host/x"] {
+            built.extend(validate_compat_url(url).err());
+        }
+        for body in ["not json", "{}"] {
+            built.extend(extract_completion(body).err());
+        }
+        for base in ["", "ftp://host", "http://127.0.0.1:9"] {
+            let rung = OpenAiCompat::new(base.to_string(), Duration::from_secs(5));
+            built.extend(rung.dispatch("prompt").await.err());
+        }
+        for status in 0..=1023u16 {
+            built.extend(classify_http_status(status).map(unavailable));
+            let envelope = cli_error_envelope(Some(status));
+            built.extend(classify_process_outcome(true, Some(0), &envelope).err());
+        }
+        built.extend(classify_process_outcome(false, Some(1), "").err());
+        for var in [
+            "ANTHROPIC_BASE_URL",
+            "ANTHROPIC_API_URL",
+            "ANTHROPIC_VERTEX_BASE_URL",
+            "CLAUDE_CODE_USE_BEDROCK",
+        ] {
+            built.extend(subscription_redirect(&env(&[(var, "1")])).map(unavailable));
+        }
+        built.extend(Router::new(Vec::new()).dispatch("prompt").await.err());
+        let (limited, _) = Scripted::rung("limited", Err("http_429"));
+        let router = Router::new(vec![limited, Scripted::rung("down", Err("http_5xx")).0])
+            .with_cooldown(Duration::from_secs(60));
+        built.extend(router.dispatch("prompt").await.err());
+        let cooled = router.dispatch("prompt").await.expect_err("both down");
+        assert!(
+            cooled.to_string().contains("limited: cooling_down"),
+            "{cooled}"
+        );
+        built.push(cooled);
+        // These need a child `claude` or cannot be triggered: the text their sites format.
+        for reason in [
+            "reviewer spawn failed: e",
+            "reviewer process has no PID",
+            "reviewer stdin write: e",
+            "reviewer I/O error: e",
+            "reviewer timed out after 1ms",
+            "openai-compat payload serialization: e",
+        ] {
+            built.push(unavailable(reason));
+        }
+
+        let leaves: Vec<String> = built
+            .iter()
+            .flat_map(|e| {
+                let text = e.to_string();
+                text.split("; ")
+                    .map(|hop| match hop.split_once(": ") {
+                        Some(("limited" | "down", reason)) => reason.to_string(),
+                        _ => hop.to_string(),
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        for reason in &leaves {
+            assert!(
+                token_class(reason).is_some(),
+                "no class entry for {reason:?}"
+            );
+        }
+        for (token, _) in REASON_CLASSES {
+            assert!(
+                leaves.iter().any(|reason| reason.starts_with(token)),
+                "entry {token:?} is reached by no path driven here"
+            );
+        }
+
+        let source = include_str!("lib.rs");
+        let production = source.split("\nmod tests {").next().unwrap_or(source);
+        assert_eq!(
+            production.matches("ProviderError::Unavailable(").count()
+                + production.matches("ProviderError::Failed(").count(),
+            25,
+            "a ProviderError site was added or removed: drive its reason above and give it \
+             a REASON_CLASSES entry, then update this count"
+        );
+    }
+
+    // ---- cooldown and routing events ------------------------------------------
+
+    /// A rung that gives the same answer every time and counts how often it is asked.
+    struct Scripted {
+        label: &'static str,
+        answer: Result<&'static str, &'static str>,
+        calls: Arc<AtomicUsize>,
+    }
+
+    impl Scripted {
+        fn rung(
+            label: &'static str,
+            answer: Result<&'static str, &'static str>,
+        ) -> (Box<dyn Provider>, Arc<AtomicUsize>) {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let rung = Self {
+                label,
+                answer,
+                calls: calls.clone(),
+            };
+            (Box::new(rung), calls)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Provider for Scripted {
+        async fn dispatch(&self, _prompt: &str) -> Result<String, ProviderError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.answer.map(str::to_string).map_err(unavailable)
+        }
+        fn label(&self) -> &'static str {
+            self.label
+        }
+    }
+
+    fn count(calls: &AtomicUsize) -> usize {
+        calls.load(Ordering::SeqCst)
+    }
+
+    const MINUTE: Duration = Duration::from_secs(60);
+
+    #[tokio::test(start_paused = true)]
+    async fn a_rate_limited_rung_is_skipped_until_the_cooldown_ends() {
+        let (limited, asked) = Scripted::rung("limited", Err("http_429"));
+        let router =
+            Router::new(vec![limited, Scripted::rung("ok", Ok("answer")).0]).with_cooldown(MINUTE);
+        for _ in 0..2 {
+            assert_eq!(router.dispatch("p").await, Ok("answer".to_string()));
+        }
+        assert_eq!(count(&asked), 1);
+        tokio::time::advance(MINUTE - Duration::from_millis(1)).await;
+        assert!(router.dispatch("p").await.is_ok());
+        assert_eq!(count(&asked), 1, "still inside the window");
+        tokio::time::advance(Duration::from_millis(1)).await;
+        assert!(router.dispatch("p").await.is_ok());
+        assert_eq!(count(&asked), 2, "the window has ended");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn only_a_rate_limit_cools_a_rung_and_only_when_asked_for() {
+        for (reason, cooldown, expected) in [
+            ("http_429", None, 2),
+            ("http_5xx", Some(MINUTE), 2),
+            ("conn_refused_or_timeout", Some(MINUTE), 2),
+            ("anthropic_cli_http_429", Some(MINUTE), 1),
+        ] {
+            let (first, asked) = Scripted::rung("first", Err(reason));
+            let mut router = Router::new(vec![first, Scripted::rung("ok", Ok("a")).0]);
+            if let Some(window) = cooldown {
+                router = router.with_cooldown(window);
+            }
+            for _ in 0..2 {
+                assert!(router.dispatch("p").await.is_ok());
+            }
+            assert_eq!(count(&asked), expected, "{reason} {cooldown:?}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_rate_limited_failed_result_cools_its_rung() {
+        let limited = ProviderError::Failed("http_429".to_string());
+        let router = Router::new(vec![
+            Box::new(RecordingProvider::new("limited", Err(limited.clone()))),
+            Scripted::rung("down", Err("http_5xx")).0,
+        ])
+        .with_cooldown(MINUTE);
+        assert_eq!(router.dispatch("p").await, Err(limited));
+        assert_eq!(
+            router.dispatch("p").await,
+            Err(unavailable("limited: cooling_down; down: http_5xx"))
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn when_every_rung_is_cooling_down_they_are_all_tried_in_order() {
+        let (one, first) = Scripted::rung("one", Err("http_429"));
+        let (two, second) = Scripted::rung("two", Err("anthropic_cli_http_429"));
+        let router = Router::new(vec![one, two]).with_cooldown(MINUTE);
+        let expected = unavailable("one: http_429; two: anthropic_cli_http_429");
+        for call in 1..=2 {
+            assert_eq!(router.dispatch("p").await, Err(expected.clone()));
+            assert_eq!((count(&first), count(&second)), (call, call));
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_cooldown_holds_across_concurrent_calls() {
+        let (limited, asked) = Scripted::rung("limited", Err("http_429"));
+        let router = Arc::new(
+            Router::new(vec![limited, Scripted::rung("ok", Ok("answer")).0])
+                .with_cooldown(MINUTE * 60),
+        );
+        let calls: Vec<_> = (0..64)
+            .map(|_| {
+                let router = router.clone();
+                tokio::spawn(async move { router.dispatch("p").await })
+            })
+            .collect();
+        for call in calls {
+            assert_eq!(call.await.expect("task"), Ok("answer".to_string()));
+        }
+        let after_the_burst = count(&asked);
+        assert!(router.dispatch("p").await.is_ok());
+        assert_eq!(count(&asked), after_the_burst);
+    }
+
+    type Seen = Arc<Mutex<Vec<RouteEvent>>>;
+
+    fn recording(router: Router) -> (Router, Seen) {
+        let seen = Seen::default();
+        let sink = seen.clone();
+        let router = router.with_observer(move |event| {
+            sink.lock().expect("lock").push(event.clone());
+        });
+        (router, seen)
+    }
+
+    fn summary(seen: &Seen) -> Vec<(&'static str, usize, RouteOutcome, Option<ErrorClass>)> {
+        seen.lock()
+            .expect("lock")
+            .drain(..)
+            .map(|e| (e.rung, e.position, e.outcome, e.class))
+            .collect()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_observer_gets_one_event_per_rung_the_call_considered() {
+        use RouteOutcome::*;
+        let (router, seen) = recording(
+            Router::new(vec![
+                Scripted::rung("limited", Err("http_429")).0,
+                Scripted::rung("ok", Ok("a")).0,
+                Scripted::rung("unreached", Ok("b")).0,
+            ])
+            .with_cooldown(MINUTE),
+        );
+        assert!(router.dispatch("p").await.is_ok());
+        assert_eq!(
+            summary(&seen),
+            [
+                ("limited", 0, Unavailable, Some(ErrorClass::RateLimited)),
+                ("ok", 1, Served, None),
+            ]
+        );
+        assert!(router.dispatch("p").await.is_ok());
+        assert_eq!(
+            summary(&seen),
+            [
+                ("limited", 0, Skipped, Some(ErrorClass::RateLimited)),
+                ("ok", 1, Served, None),
+            ]
+        );
+
+        let failing = RecordingProvider::new("bad", Err(ProviderError::Failed("no".into())));
+        let (router, seen) = recording(Router::new(vec![Box::new(failing)]));
+        assert!(router.dispatch("p").await.is_err());
+        assert_eq!(
+            summary(&seen),
+            [("bad", 0, Failed, Some(ErrorClass::Other))]
+        );
+        assert_eq!(
+            [Served, Unavailable, Failed, Skipped].map(RouteOutcome::as_str),
+            ["served", "unavailable", "failed", "skipped"]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_event_times_its_rung() {
+        struct Slow;
+        #[async_trait::async_trait]
+        impl Provider for Slow {
+            async fn dispatch(&self, _prompt: &str) -> Result<String, ProviderError> {
+                tokio::time::sleep(MINUTE).await;
+                Ok("done".to_string())
+            }
+        }
+        let (router, seen) = recording(Router::new(vec![Box::new(Slow)]));
+        assert!(router.dispatch("p").await.is_ok());
+        assert_eq!(seen.lock().expect("lock")[0].elapsed, MINUTE);
+    }
+
+    #[tokio::test]
+    async fn an_event_carries_no_prompt_completion_url_or_key() {
+        let leaky = "http://SENTINEL-host/?key=sk-SENTINEL";
+        let (router, seen) = recording(Router::new(vec![
+            Scripted::rung("down", Err(leaky)).0,
+            Scripted::rung("ok", Ok("SENTINEL-completion")).0,
+        ]));
+        assert!(router.dispatch("SENTINEL-prompt").await.is_ok());
+        let events = format!("{:?}", seen.lock().expect("lock"));
+        assert!(events.contains("down"), "{events}");
+        assert!(!events.contains("SENTINEL"), "{events}");
+    }
+
+    #[tokio::test]
+    async fn a_panicking_observer_does_not_break_the_call() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let observed = calls.clone();
+        let router = Router::new(vec![
+            Scripted::rung("down", Err("http_5xx")).0,
+            Scripted::rung("ok", Ok("answer")).0,
+        ])
+        .with_observer(move |_| {
+            observed.fetch_add(1, Ordering::SeqCst);
+            panic!("observer bug");
+        });
+        assert_eq!(router.dispatch("p").await, Ok("answer".to_string()));
+        assert_eq!(count(&calls), 2, "later events are still delivered");
+    }
+
+    /// The documented cost of a slow observer: it runs before the next rung starts, so it
+    /// delays the call and changes nothing else.
+    #[tokio::test]
+    async fn a_slow_observer_delays_the_call_and_keeps_its_result() {
+        type Log = Arc<Mutex<Vec<String>>>;
+        struct Logged(&'static str, Result<&'static str, &'static str>, Log);
+        #[async_trait::async_trait]
+        impl Provider for Logged {
+            async fn dispatch(&self, _prompt: &str) -> Result<String, ProviderError> {
+                self.2.lock().expect("lock").push(format!("ask {}", self.0));
+                self.1.map(str::to_string).map_err(unavailable)
+            }
+            fn label(&self) -> &'static str {
+                self.0
+            }
+        }
+        let log = Log::default();
+        let sink = log.clone();
+        let router = Router::new(vec![
+            Box::new(Logged("a", Err("http_5xx"), log.clone())),
+            Box::new(Logged("b", Ok("answer"), log.clone())),
+        ])
+        .with_observer(move |e| {
+            std::thread::sleep(Duration::from_millis(20));
+            sink.lock().expect("lock").push(format!("saw {}", e.rung));
+        });
+        assert_eq!(router.dispatch("p").await, Ok("answer".to_string()));
+        assert_eq!(
+            *log.lock().expect("lock"),
+            ["ask a", "saw a", "ask b", "saw b"]
+        );
+    }
+
+    #[tokio::test]
+    async fn an_empty_router_says_no_providers() {
+        assert_eq!(
+            Router::new(Vec::new()).dispatch("prompt").await,
+            Err(ProviderError::Unavailable("no_providers".to_string()))
         );
     }
 

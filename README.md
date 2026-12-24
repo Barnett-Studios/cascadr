@@ -114,7 +114,19 @@ cascadr --prompt "2 + 2 = ?"    # or pass inline
 
 The cascade is built from the environment: the `claude -p` rung first (needs `claude` on PATH),
 then an OpenAI-compatible rung if `LLM_OPENAI_COMPAT_URL` is set. Exit `0` on a completion,
-`1` if every rung was unavailable, `64` on a usage error.
+`1` if a rung failed or every rung was unavailable, `64` on a usage error.
+
+`--events` replaces the `[router] ⚠ …` line with one JSON object per rung on stderr, without the
+prompt, the completion, a URL or a key. A run that ends without a completion still prints its
+`cascadr: …` message after them.
+
+```console
+$ cascadr --events --prompt "Say hello." 2>events.jsonl
+Hello from the second rung.
+$ cat events.jsonl
+{"rung":"anthropic-cli","position":0,"outcome":"unavailable","class":"process","elapsed_ms":4}
+{"rung":"openai-compat","position":1,"outcome":"served","class":null,"elapsed_ms":212}
+```
 
 ## As a library
 
@@ -132,6 +144,34 @@ let anthropic = ClaudeCliDispatch::new(model, timeout, work_dir);
 let mut providers: Vec<Box<dyn Provider>> = vec![Box::new(anthropic)];
 if let Some(rung) = OpenAiCompat::from_env(timeout) { providers.push(Box::new(rung)); }
 let completion = Router::new(providers).dispatch(prompt).await?;
+```
+
+**Tell failures apart** without reading the reason:
+
+```rust
+if let Err(e) = router.dispatch(prompt).await {
+    match e.class() {
+        ErrorClass::Rejected => eprintln!("check the gateway's key and model"),
+        _ if e.is_transient() => eprintln!("try again later"),
+        _ => eprintln!("{e}"),
+    }
+}
+```
+
+**Cool down a rate-limited rung.** Off by default. While it cools, calls on the same `Router` skip
+it, unless every rung is cooling down:
+
+```rust
+let router = Router::new(providers).with_cooldown(Duration::from_secs(60));
+```
+
+**Watch the routing.** The observer replaces the stderr line. It runs inline: a panic in it is
+caught, and a slow one delays the call.
+
+```rust
+let router = Router::new(providers).with_observer(|event| {
+    eprintln!("{} {} {:?}", event.rung, event.outcome.as_str(), event.elapsed);
+});
 ```
 
 Implement `Provider` to add a rung; order them cheapest-first. `classify_http_status` /

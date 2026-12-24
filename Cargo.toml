@@ -23,3 +23,6 @@ async-trait = "0.1"
 libc = "0.2"
 serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "time", "process", "io-util"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }
