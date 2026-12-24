@@ -3,14 +3,17 @@
 //! Builds the cascade from the environment: the `claude -p` (`anthropic-cli`) hop
 //! first — invoked directly, **never proxied** (cache-integrity), then an
 //! OpenAI-compatible rung if `LLM_OPENAI_COMPAT_URL` is set. Reads the prompt from
-//! `--prompt` or stdin and prints the completion. Exit 0 on a completion, 1 if
-//! a rung failed or every rung was unavailable, 64 on a usage error.
+//! `--prompt` or stdin and prints the completion. `--events` prints one JSON object
+//! per rung on stderr instead of the fallthrough line. Exit 0 on a completion, 1 if a
+//! rung failed or every rung was unavailable, 64 on a usage error.
 
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::time::Duration;
 
-use cascadr::{ClaudeCliDispatch, OpenAiCompat, Provider, ProviderError, Router};
+use cascadr::{
+    ClaudeCliDispatch, ErrorClass, OpenAiCompat, Provider, ProviderError, RouteEvent, Router,
+};
 
 /// Prefixes a rung's `Failed` reason with its label, so the exit message names the rung.
 struct Named(Box<dyn Provider>);
@@ -40,20 +43,34 @@ fn failure_message(error: &ProviderError) -> String {
     }
 }
 
+fn print_event(event: &RouteEvent) {
+    let line = serde_json::json!({
+        "rung": event.rung,
+        "position": event.position,
+        "outcome": event.outcome.as_str(),
+        "class": event.class.map(ErrorClass::as_str),
+        "elapsed_ms": u64::try_from(event.elapsed.as_millis()).unwrap_or(u64::MAX),
+    });
+    // A closed stderr loses the event, not the completion.
+    let _ = writeln!(std::io::stderr(), "{line}");
+}
+
 #[tokio::main]
 async fn main() {
     let args: Vec<String> = std::env::args().collect();
 
     let mut model = String::from("sonnet");
     let mut prompt: Option<String> = None;
+    let mut events = false;
     let mut i = 1usize;
     while i < args.len() {
         match args[i].as_str() {
             "-h" | "--help" => {
                 println!(
-                    "usage: cascadr [--model <name>] [--prompt <text>]\n\
+                    "usage: cascadr [--model <name>] [--prompt <text>] [--events]\n\
                      reads the prompt from --prompt or stdin; dispatches through the\n\
-                     cost-ordered cascade (claude -p, then $LLM_OPENAI_COMPAT_URL if set)."
+                     cost-ordered cascade (claude -p, then $LLM_OPENAI_COMPAT_URL if set).\n\
+                     --events: one JSON object per rung on stderr."
                 );
                 std::process::exit(0);
             }
@@ -71,6 +88,7 @@ async fn main() {
                     None => usage_err("--prompt requires an argument"),
                 }
             }
+            "--events" => events = true,
             other => usage_err(&format!("unknown flag '{other}'")),
         }
         i += 1;
@@ -94,7 +112,10 @@ async fn main() {
     if let Some(openai_compat) = OpenAiCompat::from_env(timeout) {
         providers.push(Box::new(Named(Box::new(openai_compat))));
     }
-    let router = Router::new(providers);
+    let mut router = Router::new(providers);
+    if events {
+        router = router.with_observer(print_event);
+    }
 
     match router.dispatch(&prompt).await {
         Ok(completion) => {
