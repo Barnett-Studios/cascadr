@@ -83,6 +83,10 @@ caller's — cascadr has no basis for one.
 `ProviderError::class()` returns an `ErrorClass` (`#[non_exhaustive]`), read from the reason.
 `is_transient()` is true for `RateLimited`, `Server` and `Unreachable`.
 
+Every failed `curl` call reads `conn_refused_or_timeout`, so `Unreachable`: refused or timed out, but
+also a host that does not resolve, a bad certificate or a malformed URL, which no retry fixes. A
+caller should limit its retries. A 3xx answer is not followed; it reads `http_4xx`, so `Rejected`.
+
 | Class | Reasons |
 |---|---|
 | `RateLimited` | `http_429`, `anthropic_cli_http_429`, `cooling_down` |
@@ -105,7 +109,8 @@ a rung. A routing event carries each rung's own class.
 skipped by that `Router` for `window` and named `cooling_down` in the aggregated reason. When every
 rung is cooling down as a call starts, that call tries them all in order. When only some are, the
 skipped ones are not asked, even if every other rung is unavailable. The state is shared by
-concurrent calls; a call already in a rung is not interrupted.
+concurrent calls; a call already in a rung is not interrupted. A `Failed` result with a
+`RateLimited` reason ends its call and cools the rung too.
 
 ## Routing events
 

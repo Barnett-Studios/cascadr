@@ -79,6 +79,7 @@ impl ErrorClass {
 
 /// Every reason this crate builds, with its class. An entry ending in `_` or a space is the
 /// prefix of a reason with a variable tail; every other entry matches a whole reason.
+/// `conn_refused_or_timeout` covers every failed `curl` call, whatever the cause.
 const REASON_CLASSES: &[(&str, ErrorClass)] = &[
     ("http_429", ErrorClass::RateLimited),
     ("http_5xx", ErrorClass::Server),
@@ -177,6 +178,9 @@ impl ProviderError {
 
     /// Whether the same call may succeed later: the class is `RateLimited`, `Server` or
     /// `Unreachable`.
+    ///
+    /// Every failed `curl` call reads as `Unreachable`, including a wrong address or a bad
+    /// certificate that no retry fixes, so limit retries.
     pub fn is_transient(&self) -> bool {
         matches!(
             self.class(),
@@ -934,7 +938,8 @@ impl Router {
     /// Skip a rung for `window` after it answers [`ErrorClass::RateLimited`]. Off by default.
     ///
     /// A skipped rung is named `cooling_down` in the aggregated reason. When every rung is
-    /// cooling down as a call starts, that call skips none of them.
+    /// cooling down as a call starts, that call skips none of them. A `Failed` result with a
+    /// `RateLimited` reason ends its call and cools the rung too.
     pub fn with_cooldown(mut self, window: Duration) -> Self {
         self.cooldown = Some(window);
         self
@@ -2093,6 +2098,21 @@ mod tests {
             }
             assert_eq!(count(&asked), expected, "{reason} {cooldown:?}");
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_rate_limited_failed_result_cools_its_rung() {
+        let limited = ProviderError::Failed("http_429".to_string());
+        let router = Router::new(vec![
+            Box::new(RecordingProvider::new("limited", Err(limited.clone()))),
+            Scripted::rung("down", Err("http_5xx")).0,
+        ])
+        .with_cooldown(MINUTE);
+        assert_eq!(router.dispatch("p").await, Err(limited));
+        assert_eq!(
+            router.dispatch("p").await,
+            Err(unavailable("limited: cooling_down; down: http_5xx"))
+        );
     }
 
     #[tokio::test(start_paused = true)]

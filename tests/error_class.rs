@@ -15,6 +15,7 @@ case "$url" in
   *ratelimit/*) printf '{}\n429' ;;
   *badkey/*)    printf '{}\n401' ;;
   *boom/*)      printf '{}\n500' ;;
+  *moved/*)     printf '{}\n302' ;;
   *garbage/*)   printf 'not json\n200' ;;
   *)            exit 7 ;;
 esac
@@ -76,6 +77,8 @@ async fn a_caller_tells_the_failures_apart_without_reading_strings() {
         ("refused", ErrorClass::Unreachable),
         ("boom", ErrorClass::Server),
         ("garbage", ErrorClass::Malformed),
+        // Redirects are not followed, and read as a rejection.
+        ("moved", ErrorClass::Rejected),
     ] {
         let rung = OpenAiCompat::new(
             format!("http://127.0.0.1:9/{case}"),
