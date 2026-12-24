@@ -114,7 +114,8 @@ cascadr --prompt "2 + 2 = ?"    # or pass inline
 
 The cascade is built from the environment: the `claude -p` rung first (needs `claude` on PATH),
 then an OpenAI-compatible rung if `LLM_OPENAI_COMPAT_URL` is set. Exit `0` on a completion,
-`1` if a rung failed or every rung was unavailable, `64` on a usage error.
+`1` if a rung failed or every rung was unavailable, `64` on a usage error. `cascadr --version`
+(or `-V`) prints `cascadr <version>` and exits `0`.
 
 `--events` replaces the `[router] ⚠ …` line with one JSON object per rung on stderr, without the
 prompt, the completion, a URL or a key. A run that ends without a completion still prints its

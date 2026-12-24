@@ -242,6 +242,7 @@ the subscription hop.
 
 ```
 cascadr [--model <name>] [--prompt <text>] [--events]   # prompt also read from stdin
+cascadr --version | -V                                  # first argument only
 ```
 
 Exit `0` completion · `1` a rung failed (`cascadr: rung failed: <label>: <reason>`) or all rungs

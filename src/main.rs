@@ -62,6 +62,14 @@ async fn main() {
     let mut model = String::from("sonnet");
     let mut prompt: Option<String> = None;
     let mut events = false;
+    if let Some("--version" | "-V") = args.get(1).map(String::as_str) {
+        let _ = writeln!(
+            std::io::stdout(),
+            concat!("cascadr ", env!("CARGO_PKG_VERSION"))
+        );
+        std::process::exit(0);
+    }
+
     let mut i = 1usize;
     while i < args.len() {
         match args[i].as_str() {
@@ -70,7 +78,8 @@ async fn main() {
                     "usage: cascadr [--model <name>] [--prompt <text>] [--events]\n\
                      reads the prompt from --prompt or stdin; dispatches through the\n\
                      cost-ordered cascade (claude -p, then $LLM_OPENAI_COMPAT_URL if set).\n\
-                     --events: one JSON object per rung on stderr."
+                     --events: one JSON object per rung on stderr.\n\
+                     --version, -V (first argument only): print the version."
                 );
                 std::process::exit(0);
             }
